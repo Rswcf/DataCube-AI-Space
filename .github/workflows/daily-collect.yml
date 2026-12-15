@@ -37,6 +37,7 @@ jobs:
           if [ -n "$PERIOD" ]; then
             echo "PERIOD=$PERIOD" >> "$GITHUB_OUTPUT"
             echo "SKIP=false" >> "$GITHUB_OUTPUT"
+            echo "CATCH_UP_DAYS=0" >> "$GITHUB_OUTPUT"
             echo "Using manually requested period $PERIOD"
             exit 0
           fi
@@ -45,6 +46,7 @@ jobs:
             PERIOD=$(TZ=Europe/Berlin date +%F)
             echo "PERIOD=$PERIOD" >> "$GITHUB_OUTPUT"
             echo "SKIP=false" >> "$GITHUB_OUTPUT"
+            echo "CATCH_UP_DAYS=0" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -55,6 +57,10 @@ jobs:
 
           echo "PERIOD=$PERIOD" >> "$GITHUB_OUTPUT"
           echo "SKIP=false" >> "$GITHUB_OUTPUT"
+          # GitHub can delay a scheduled run past the next Berlin midnight
+          # (2026-12-02 was lost that way). After this period, also collect any
+          # never-started day of the 3 before it; source prefetch keeps 7 days.
+          echo "CATCH_UP_DAYS=3" >> "$GITHUB_OUTPUT"
           echo "Resolved period $PERIOD from schedule '$SCHEDULE' at Berlin hour $BERLIN_HOUR"
 
       - name: Collect and verify published content
@@ -64,7 +70,8 @@ jobs:
           API_BASE_URL: ${{ secrets.API_BASE_URL }}
           ADMIN_API_KEY: ${{ secrets.ADMIN_API_KEY }}
           PERIOD: ${{ steps.period.outputs.PERIOD }}
-        run: python3 ai-hub-backend/scripts/daily_automation.py collect --period "$PERIOD"
+          CATCH_UP_DAYS: ${{ steps.period.outputs.CATCH_UP_DAYS }}
+        run: python3 ai-hub-backend/scripts/daily_automation.py collect --period "$PERIOD" --catch-up-days "$CATCH_UP_DAYS"
 
       # Newsletter is sent by a separate workflow (daily-newsletter.yml) at
       # morning Berlin slots, after collection of the closed target day.

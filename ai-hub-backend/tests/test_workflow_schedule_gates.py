@@ -93,14 +93,16 @@ def test_collection_targets_the_intended_day_however_late_the_run_starts(
     tmp_path, now_utc, schedule, expected_period
 ):
     outputs = _run_determine_period(tmp_path, COLLECT, now_utc, schedule=schedule)
-    assert outputs == {"PERIOD": expected_period, "SKIP": "false"}
+    # Scheduled runs also catch up unfinished earlier days (see daily_automation).
+    assert outputs == {"PERIOD": expected_period, "SKIP": "false", "CATCH_UP_DAYS": "3"}
 
 
 def test_manual_collection_uses_the_requested_period(tmp_path):
     outputs = _run_determine_period(
         tmp_path, COLLECT, "2026-09-14T10:00:00", event="workflow_dispatch", period_input="2026-09-08"
     )
-    assert outputs == {"PERIOD": "2026-09-08", "SKIP": "false"}
+    # A manual run collects only the requested period.
+    assert outputs == {"PERIOD": "2026-09-08", "SKIP": "false", "CATCH_UP_DAYS": "0"}
 
 
 @pytest.mark.parametrize(
