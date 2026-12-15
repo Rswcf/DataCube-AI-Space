@@ -5,6 +5,9 @@ Never retry a newsletter POST: a lost response may still have sent messages.
 The backend's per-language send ledger handles later scheduled invocations.
 Read-only GETs do retry transient failures (timeouts, connection errors, 5xx):
 on 2026-11-20 a traffic burst exhausted the API's database pool for ~17 minutes.
+Scheduled collections then catch up never-started earlier days: on 2026-12-04 a
+GitHub schedule delay pushed a run past Berlin midnight and 2026-12-02 was
+never collected.
 """
 
 import argparse
@@ -12,6 +15,7 @@ import json
 import os
 import re
 import time
+from datetime import date, timedelta
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -22,10 +26,29 @@ GET_TIMEOUT_SECONDS = 60
 NEWSLETTER_TIMEOUT_SECONDS = 300
 # Waits between GET attempts: 5 attempts spread over ~7.5 minutes of backoff.
 GET_RETRY_DELAYS = (30, 60, 120, 240)
+# daily-collect.yml allows 140 minutes. Catch-up never starts a day with less
+# than 10 minutes left of this budget, and splits what is left over 2 attempts.
+CATCH_UP_BUDGET_SECONDS = 130 * 60
+CATCH_UP_MIN_SECONDS = 10 * 60
+
+
+def catch_up_periods(period, days):
+    """The `days` daily periods before `period`, oldest first, then `period`.
+
+    Weekly periods (YYYY-kwNN) have no daily predecessors to catch up.
+    """
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", period):
+        return [period]
+    target = date.fromisoformat(period)
+    return [(target - timedelta(days=offset)).isoformat() for offset in range(days, 0, -1)] + [period]
 
 
 class AutomationError(RuntimeError):
     pass
+
+
+class CatchUpError(AutomationError):
+    """The target period is published; an earlier missed day is not."""
 
 
 class TransientError(AutomationError):
@@ -34,13 +57,14 @@ class TransientError(AutomationError):
 
 class DailyAutomation:
     def __init__(self, base_url, api_key, *, poll_seconds=60, timeout_seconds=3600,
-                 retry_delays=GET_RETRY_DELAYS, sleep=time.sleep):
+                 retry_delays=GET_RETRY_DELAYS, sleep=time.sleep, clock=time.monotonic):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.poll_seconds = poll_seconds
         self.timeout_seconds = timeout_seconds
         self.retry_delays = tuple(retry_delays)
         self.sleep = sleep
+        self.clock = clock
 
     def request(self, method, path, **params):
         if method != "GET":
@@ -130,6 +154,41 @@ class DailyAutomation:
 
         raise AutomationError(f"Collection did not publish {period} after two attempts: {json.dumps(result)}")
 
+    def collect_with_catch_up(self, period, days, *, budget_seconds=CATCH_UP_BUDGET_SECONDS):
+        """Collect `period` first, then never-started days before it.
+
+        Only `unknown` days are caught up: a delayed schedule leaves exactly
+        that. A failed, empty or running earlier day is reported, not
+        re-triggered, so one bad day cannot turn every run red. Catch-up uses
+        only the time left in `budget_seconds`; the target never waits for it.
+        A catch-up failure raises CatchUpError after the target is published.
+        """
+        started = self.clock()
+        lines = [self.collect(period)]
+        failures = []
+        for earlier in catch_up_periods(period, days)[:-1]:
+            remaining = budget_seconds - (self.clock() - started)
+            if remaining < CATCH_UP_MIN_SECONDS:
+                failures.append(f"{earlier}: not checked, job time budget used up")
+                continue
+            try:
+                state = self.status(earlier)["status"]
+                if state == "completed":
+                    continue
+                if state != "unknown":
+                    lines.append(f"Not catching up {earlier}: status is {state}; re-run it by hand.")
+                    continue
+                saved, self.timeout_seconds = self.timeout_seconds, min(self.timeout_seconds, remaining / 2)
+                try:
+                    lines.append(self.collect(earlier).replace("Collected", "Caught up", 1))
+                finally:
+                    self.timeout_seconds = saved
+            except AutomationError as exc:
+                failures.append(f"{earlier}: {exc}")
+        if failures:
+            raise CatchUpError(" ".join(lines) + " Catch-up failed for " + "; ".join(failures))
+        return " ".join(lines)
+
     def newsletter(self, period):
         result = self.status(period)
         if result["status"] != "completed":
@@ -157,6 +216,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=("collect", "newsletter"))
     parser.add_argument("--period", required=True)
+    parser.add_argument("--catch-up-days", type=int, default=0, choices=range(0, 7),
+                        help="collect: also collect unfinished days this many days before --period")
     args = parser.parse_args()
     if not re.fullmatch(r"\d{4}-(?:\d{2}-\d{2}|kw\d{2})", args.period):
         parser.error("period must be YYYY-MM-DD or YYYY-kwNN")
@@ -165,11 +226,16 @@ def main():
     if not base_url or not api_key:
         parser.error("API_BASE_URL and ADMIN_API_KEY are required")
     automation = DailyAutomation(base_url, api_key)
-    failed = False
+    failed = target_published = False
     try:
-        summary = getattr(automation, args.operation)(args.period)
+        if args.operation == "collect" and args.catch_up_days:
+            summary = automation.collect_with_catch_up(args.period, args.catch_up_days)
+        else:
+            summary = getattr(automation, args.operation)(args.period)
+        target_published = True
     except AutomationError as exc:
         failed = True
+        target_published = isinstance(exc, CatchUpError)
         summary = str(exc)
     summary = summary.replace(api_key, "[redacted]")
     summary = re.sub(r"sk-or-v1-[A-Za-z0-9]+", "[redacted]", summary)
@@ -177,7 +243,9 @@ def main():
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as stream:
             stream.write(f"### {args.operation}: {'FAILED' if failed else 'verified'}\n\n{summary}\n")
-    if not failed and args.operation == "collect" and os.environ.get("GITHUB_OUTPUT"):
+    # RESULT reflects the target period: IndexNow still pings it when only
+    # an earlier catch-up day failed.
+    if target_published and args.operation == "collect" and os.environ.get("GITHUB_OUTPUT"):
         with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
             stream.write("RESULT=completed\n")
     return 1 if failed else 0
